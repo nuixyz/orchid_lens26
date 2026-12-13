@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Linking,
@@ -17,18 +17,30 @@ import {
 import { useResizer } from 'react-native-vision-camera-resizer';
 import { useTensorflowModel } from 'react-native-fast-tflite';
 import { scheduleOnRN } from 'react-native-worklets';
+import * as Speech from 'expo-speech';
 
 import { CLASS_NAMES } from './src/classes';
+import { speakableName } from './src/speech';
 import {
   INPUT_SIZE,
+  KEEP_THRESHOLD,
+  LOCK_FRAMES,
+  LOCK_THRESHOLD,
   MEAN,
-  MIN_CONFIDENCE,
+  MIN_HOLD_MS,
   NUM_CLASSES,
+  RELEASE_MS,
   SMOOTHING,
   STD,
+  SWITCH_FRAMES,
+  SWITCH_THRESHOLD,
+  TTS_LANGUAGE,
+  TTS_RATE,
+  UI_REFRESH_MS,
 } from './src/config';
 
 type Prediction = { index: number; name: string; prob: number };
+type Locked = { index: number; name: string; conf: number; since: number };
 
 export default function App() {
   const { hasPermission, requestPermission } = useCameraPermission();
@@ -48,20 +60,129 @@ export default function App() {
     pixelLayout: 'interleaved',
   });
 
-  const [top, setTop] = useState<Prediction[]>([]);
-  const smoothed = useRef<Float32Array>(new Float32Array(NUM_CLASSES));
+  // What the user sees: one "locked" species that stays up until we are sure it is gone.
+  const [locked, setLocked] = useState<Locked | null>(null);
+  const [alts, setAlts] = useState<Prediction[]>([]);
+  const [speaking, setSpeaking] = useState(false);
 
-  // Runs on the JS thread; receives softmax probabilities from the worklet.
-  const onProbs = useCallback((probs: number[]) => {
-    const s = smoothed.current;
-    for (let i = 0; i < NUM_CLASSES; i++) {
-      s[i] = SMOOTHING * s[i] + (1 - SMOOTHING) * probs[i];
-    }
-    const idx = Array.from({ length: NUM_CLASSES }, (_, i) => i)
-      .sort((a, b) => s[b] - s[a])
-      .slice(0, 3);
-    setTop(idx.map((i) => ({ index: i, name: CLASS_NAMES[i], prob: s[i] })));
+  const ema = useRef<Float32Array>(new Float32Array(NUM_CLASSES));
+  const lockedRef = useRef<Locked | null>(null);
+  const candidate = useRef({ index: -1, frames: 0 });
+  const lastGoodAt = useRef(0);
+  const lastUiAt = useRef(0);
+
+  const stopSpeech = useCallback(() => {
+    Speech.stop();
+    setSpeaking(false);
   }, []);
+
+  const lockTo = useCallback(
+    (index: number, prob: number, now: number) => {
+      const next = { index, name: CLASS_NAMES[index], conf: prob, since: now };
+      lockedRef.current = next;
+      lastGoodAt.current = now;
+      lastUiAt.current = now;
+      candidate.current = { index: -1, frames: 0 };
+      Speech.stop();
+      setSpeaking(false);
+      setLocked(next);
+    },
+    []
+  );
+
+  const unlock = useCallback(() => {
+    lockedRef.current = null;
+    candidate.current = { index: -1, frames: 0 };
+    Speech.stop();
+    setSpeaking(false);
+    setLocked(null);
+    setAlts([]);
+  }, []);
+
+  // "Scan again": drop the current result and forget the recent history.
+  const scanAgain = useCallback(() => {
+    ema.current.fill(0);
+    unlock();
+  }, [unlock]);
+
+  // Runs on the JS thread for every frame; receives softmax probabilities from the worklet.
+  const onProbs = useCallback(
+    (probs: number[]) => {
+      const now = Date.now();
+      const s = ema.current;
+      let topIdx = 0;
+      for (let i = 0; i < NUM_CLASSES; i++) {
+        s[i] = SMOOTHING * s[i] + (1 - SMOOTHING) * probs[i];
+        if (s[i] > s[topIdx]) topIdx = i;
+      }
+      const topProb = s[topIdx];
+      const cur = lockedRef.current;
+
+      if (cur == null) {
+        // Not showing anything yet: need a clear, consistent leader before we show it.
+        if (topProb >= LOCK_THRESHOLD) {
+          const c = candidate.current;
+          c.frames = c.index === topIdx ? c.frames + 1 : 1;
+          c.index = topIdx;
+          if (c.frames >= LOCK_FRAMES) lockTo(topIdx, topProb, now);
+        } else {
+          candidate.current = { index: -1, frames: 0 };
+        }
+        return;
+      }
+
+      // Showing something: keep it until it is clearly gone or clearly replaced.
+      const curProb = s[cur.index];
+      if (curProb >= KEEP_THRESHOLD) lastGoodAt.current = now;
+
+      if (topIdx !== cur.index && topProb >= SWITCH_THRESHOLD) {
+        const c = candidate.current;
+        c.frames = c.index === topIdx ? c.frames + 1 : 1;
+        c.index = topIdx;
+        if (c.frames >= SWITCH_FRAMES && now - cur.since >= MIN_HOLD_MS) {
+          lockTo(topIdx, topProb, now);
+          return;
+        }
+      } else {
+        candidate.current = { index: -1, frames: 0 };
+      }
+
+      if (now - lastGoodAt.current > RELEASE_MS) {
+        unlock();
+        return;
+      }
+
+      // Refresh the meter and alternatives slowly so they do not flicker.
+      if (now - lastUiAt.current >= UI_REFRESH_MS) {
+        lastUiAt.current = now;
+        setLocked({ ...cur, conf: curProb });
+        const order = Array.from({ length: NUM_CLASSES }, (_, i) => i)
+          .filter((i) => i !== cur.index)
+          .sort((a, b) => s[b] - s[a])
+          .slice(0, 2);
+        setAlts(order.map((i) => ({ index: i, name: CLASS_NAMES[i], prob: s[i] })));
+      }
+    },
+    [lockTo, unlock]
+  );
+
+  const toggleSpeech = useCallback(() => {
+    if (locked == null) return;
+    if (speaking) {
+      stopSpeech();
+      return;
+    }
+    setSpeaking(true);
+    Speech.speak(speakableName(locked.name), {
+      language: TTS_LANGUAGE,
+      rate: TTS_RATE,
+      onDone: () => setSpeaking(false),
+      onStopped: () => setSpeaking(false),
+      onError: () => setSpeaking(false),
+    });
+  }, [locked, speaking, stopSpeech]);
+
+  useEffect(() => () => void Speech.stop(), []);
 
   const frameOutput = useFrameOutput({
     pixelFormat: 'yuv',
@@ -135,9 +256,6 @@ export default function App() {
     );
   }
 
-  const best = top[0];
-  const confident = best != null && best.prob >= MIN_CONFIDENCE;
-
   return (
     <View style={styles.fill}>
       <StatusBar barStyle="light-content" />
@@ -163,20 +281,26 @@ export default function App() {
       )}
 
       <View style={styles.card}>
-        {confident ? (
+        {locked != null ? (
           <>
-            <Text style={styles.name} numberOfLines={2}>
-              {best.name}
-            </Text>
+            <Text style={styles.name}>{locked.name}</Text>
             <View style={styles.barTrack}>
-              <View style={[styles.barFill, { width: `${best.prob * 100}%` }]} />
+              <View style={[styles.barFill, { width: `${Math.round(locked.conf * 100)}%` }]} />
             </View>
-            <Text style={styles.conf}>{(best.prob * 100).toFixed(1)}% confidence</Text>
-            {top.slice(1).map((p) => (
+            <Text style={styles.conf}>{Math.round(locked.conf * 100)}% confidence</Text>
+            {alts.map((p) => (
               <Text key={p.index} style={styles.alt} numberOfLines={1}>
-                {p.name} · {(p.prob * 100).toFixed(1)}%
+                {p.name} · {Math.round(p.prob * 100)}%
               </Text>
             ))}
+            <View style={styles.row}>
+              <Pressable style={styles.speakBtn} onPress={toggleSpeech}>
+                <Text style={styles.speakText}>{speaking ? '⏹  Stop' : '🔊  Pronounce'}</Text>
+              </Pressable>
+              <Pressable style={styles.scanBtn} onPress={scanAgain}>
+                <Text style={styles.scanText}>Scan again</Text>
+              </Pressable>
+            </View>
           </>
         ) : (
           <Text style={styles.hint}>Point the camera at an orchid</Text>
@@ -225,6 +349,7 @@ const styles = StyleSheet.create({
     padding: 16,
     borderRadius: 16,
     backgroundColor: 'rgba(0,0,0,0.65)',
+    minHeight: 64,
   },
   name: { color: '#fff', fontSize: 22, fontWeight: '700' },
   barTrack: {
@@ -238,4 +363,22 @@ const styles = StyleSheet.create({
   conf: { color: '#ddd', marginTop: 6, marginBottom: 6 },
   alt: { color: '#aaa', fontSize: 13, marginTop: 2 },
   hint: { color: '#ddd', fontSize: 16, textAlign: 'center' },
+  row: { flexDirection: 'row', gap: 10, marginTop: 14 },
+  speakBtn: {
+    flex: 1,
+    backgroundColor: '#a855f7',
+    paddingVertical: 11,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  speakText: { color: '#fff', fontWeight: '600' },
+  scanBtn: {
+    paddingHorizontal: 16,
+    paddingVertical: 11,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.35)',
+    alignItems: 'center',
+  },
+  scanText: { color: '#fff' },
 });
