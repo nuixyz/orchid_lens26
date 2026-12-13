@@ -8,7 +8,10 @@
     "userInterfaceStyle": "light",
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.anonymous.OrchidLens"
+      "bundleIdentifier": "com.anonymous.OrchidLens",
+      "infoPlist": {
+        "NSCameraUsageDescription": "OrchidLens uses the camera to identify orchids."
+      }
     },
     "android": {
       "adaptiveIcon": {
@@ -18,7 +21,8 @@
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": false,
-      "package": "com.anonymous.OrchidLens"
+      "package": "com.anonymous.OrchidLens",
+      "permissions": ["android.permission.CAMERA"]
     },
     "web": {
       "favicon": "./assets/favicon.png"

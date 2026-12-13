@@ -36,11 +36,9 @@ import {
   SWITCH_THRESHOLD,
   TTS_LANGUAGE,
   TTS_RATE,
-  UI_REFRESH_MS,
 } from './src/config';
 
-type Prediction = { index: number; name: string; prob: number };
-type Locked = { index: number; name: string; conf: number; since: number };
+type Locked = { index: number; name: string; since: number };
 
 export default function App() {
   const { hasPermission, requestPermission } = useCameraPermission();
@@ -62,33 +60,27 @@ export default function App() {
 
   // What the user sees: one "locked" species that stays up until we are sure it is gone.
   const [locked, setLocked] = useState<Locked | null>(null);
-  const [alts, setAlts] = useState<Prediction[]>([]);
   const [speaking, setSpeaking] = useState(false);
 
   const ema = useRef<Float32Array>(new Float32Array(NUM_CLASSES));
   const lockedRef = useRef<Locked | null>(null);
   const candidate = useRef({ index: -1, frames: 0 });
   const lastGoodAt = useRef(0);
-  const lastUiAt = useRef(0);
 
   const stopSpeech = useCallback(() => {
     Speech.stop();
     setSpeaking(false);
   }, []);
 
-  const lockTo = useCallback(
-    (index: number, prob: number, now: number) => {
-      const next = { index, name: CLASS_NAMES[index], conf: prob, since: now };
-      lockedRef.current = next;
-      lastGoodAt.current = now;
-      lastUiAt.current = now;
-      candidate.current = { index: -1, frames: 0 };
-      Speech.stop();
-      setSpeaking(false);
-      setLocked(next);
-    },
-    []
-  );
+  const lockTo = useCallback((index: number, now: number) => {
+    const next = { index, name: CLASS_NAMES[index], since: now };
+    lockedRef.current = next;
+    lastGoodAt.current = now;
+    candidate.current = { index: -1, frames: 0 };
+    Speech.stop();
+    setSpeaking(false);
+    setLocked(next);
+  }, []);
 
   const unlock = useCallback(() => {
     lockedRef.current = null;
@@ -96,7 +88,6 @@ export default function App() {
     Speech.stop();
     setSpeaking(false);
     setLocked(null);
-    setAlts([]);
   }, []);
 
   // "Scan again": drop the current result and forget the recent history.
@@ -124,7 +115,7 @@ export default function App() {
           const c = candidate.current;
           c.frames = c.index === topIdx ? c.frames + 1 : 1;
           c.index = topIdx;
-          if (c.frames >= LOCK_FRAMES) lockTo(topIdx, topProb, now);
+          if (c.frames >= LOCK_FRAMES) lockTo(topIdx, now);
         } else {
           candidate.current = { index: -1, frames: 0 };
         }
@@ -132,36 +123,21 @@ export default function App() {
       }
 
       // Showing something: keep it until it is clearly gone or clearly replaced.
-      const curProb = s[cur.index];
-      if (curProb >= KEEP_THRESHOLD) lastGoodAt.current = now;
+      if (s[cur.index] >= KEEP_THRESHOLD) lastGoodAt.current = now;
 
       if (topIdx !== cur.index && topProb >= SWITCH_THRESHOLD) {
         const c = candidate.current;
         c.frames = c.index === topIdx ? c.frames + 1 : 1;
         c.index = topIdx;
         if (c.frames >= SWITCH_FRAMES && now - cur.since >= MIN_HOLD_MS) {
-          lockTo(topIdx, topProb, now);
+          lockTo(topIdx, now);
           return;
         }
       } else {
         candidate.current = { index: -1, frames: 0 };
       }
 
-      if (now - lastGoodAt.current > RELEASE_MS) {
-        unlock();
-        return;
-      }
-
-      // Refresh the meter and alternatives slowly so they do not flicker.
-      if (now - lastUiAt.current >= UI_REFRESH_MS) {
-        lastUiAt.current = now;
-        setLocked({ ...cur, conf: curProb });
-        const order = Array.from({ length: NUM_CLASSES }, (_, i) => i)
-          .filter((i) => i !== cur.index)
-          .sort((a, b) => s[b] - s[a])
-          .slice(0, 2);
-        setAlts(order.map((i) => ({ index: i, name: CLASS_NAMES[i], prob: s[i] })));
-      }
+      if (now - lastGoodAt.current > RELEASE_MS) unlock();
     },
     [lockTo, unlock]
   );
@@ -284,15 +260,6 @@ export default function App() {
         {locked != null ? (
           <>
             <Text style={styles.name}>{locked.name}</Text>
-            <View style={styles.barTrack}>
-              <View style={[styles.barFill, { width: `${Math.round(locked.conf * 100)}%` }]} />
-            </View>
-            <Text style={styles.conf}>{Math.round(locked.conf * 100)}% confidence</Text>
-            {alts.map((p) => (
-              <Text key={p.index} style={styles.alt} numberOfLines={1}>
-                {p.name} · {Math.round(p.prob * 100)}%
-              </Text>
-            ))}
             <View style={styles.row}>
               <Pressable style={styles.speakBtn} onPress={toggleSpeech}>
                 <Text style={styles.speakText}>{speaking ? '⏹  Stop' : '🔊  Pronounce'}</Text>
@@ -343,33 +310,24 @@ const styles = StyleSheet.create({
   loadingText: { color: '#fff' },
   card: {
     position: 'absolute',
-    left: 16,
-    right: 16,
-    bottom: 40,
-    padding: 16,
+    left: 15,
+    right: 15,
+    bottom: 38,
+    padding: 15,
     borderRadius: 16,
     backgroundColor: 'rgba(0,0,0,0.65)',
     minHeight: 64,
   },
-  name: { color: '#fff', fontSize: 22, fontWeight: '700' },
-  barTrack: {
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: 'rgba(255,255,255,0.2)',
-    marginTop: 10,
-    overflow: 'hidden',
-  },
-  barFill: { height: 6, backgroundColor: '#a855f7' },
-  conf: { color: '#ddd', marginTop: 6, marginBottom: 6 },
-  alt: { color: '#aaa', fontSize: 13, marginTop: 2 },
+  name: { color: '#fff', fontSize: 20, fontWeight: '700' },
   hint: { color: '#ddd', fontSize: 16, textAlign: 'center' },
-  row: { flexDirection: 'row', gap: 10, marginTop: 14 },
+  row: { flexDirection: 'row', gap: 10, marginTop: 16 },
   speakBtn: {
     flex: 1,
     backgroundColor: '#a855f7',
     paddingVertical: 11,
     borderRadius: 10,
     alignItems: 'center',
+    justifyContent: 'center',
   },
   speakText: { color: '#fff', fontWeight: '600' },
   scanBtn: {
@@ -379,6 +337,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(255,255,255,0.35)',
     alignItems: 'center',
+    justifyContent: 'center',
   },
   scanText: { color: '#fff' },
 });

@@ -27,8 +27,6 @@ export const SWITCH_THRESHOLD = 0.7; // another species must beat this to replac
 export const SWITCH_FRAMES = 15; // ...for this many consecutive frames
 export const MIN_HOLD_MS = 3000; // ...and the shown species has been up at least this long
 
-export const UI_REFRESH_MS = 1000; // confidence meter / alternatives update at most this often
-
 // Text-to-speech
 export const TTS_LANGUAGE = 'en-US'; // try 'it-IT' if Latin names sound better with Italian vowels
 export const TTS_RATE = 0.8; // 1.0 = normal; a bit slower helps with scientific names
